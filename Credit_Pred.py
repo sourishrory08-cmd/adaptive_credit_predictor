@@ -41,15 +41,12 @@ DEFAULT_STATE = 5
 # MODEL PARAMETERS
 # ============================================================
 
-# The forgetting rate is no longer fixed.
+# Fixed recency decay used in the badness score.
 #
-# A clean history receives a smaller lambda and therefore
-# forgets old observations more quickly.
-#
-# A bad history receives a lambda closer to 1 and therefore
-# keeps older observations alive for longer.
-LAMBDA_MIN = 0.60
-LAMBDA_MAX = 0.98
+# The same lambda is used for every account.
+# Recent states receive more weight than older states,
+# but the decay itself does not depend on the borrower.
+DECAY = 0.80
 
 # Recency weighting used when two adaptive histories
 # are compared with each other.
@@ -350,117 +347,22 @@ def load_home_credit_bureau_balance(
 
 
 # ============================================================
-# RANDOM DECAY PARAMETER FROM THE REALISED HISTORY
-# ============================================================
-
-def history_severity(history):
-    """
-    Severity statistic used only to determine lambda_n.
-
-    It uses three simple features of the realised history:
-
-    1. average severity,
-    2. worst state ever reached,
-    3. fraction of months in state 2 or worse.
-
-    Every term lies in [0,1], hence so does S_n.
-    """
-
-    if not history:
-        raise ValueError(
-            "History cannot be empty."
-        )
-
-    history_array = np.asarray(
-        history,
-        dtype=float,
-    )
-
-    mean_severity = (
-        history_array.mean()
-        / DEFAULT_STATE
-    )
-
-    maximum_severity = (
-        history_array.max()
-        / DEFAULT_STATE
-    )
-
-    bad_month_fraction = float(
-        np.mean(
-            history_array >= 2
-        )
-    )
-
-    severity = (
-        0.60
-        * mean_severity
-        +
-        0.25
-        * maximum_severity
-        +
-        0.15
-        * bad_month_fraction
-    )
-
-    return float(
-        np.clip(
-            severity,
-            0.0,
-            1.0,
-        )
-    )
-
-
-def adaptive_lambda(history):
-    """
-    Lambda_n is a function of the realised history.
-
-        lambda_n
-        =
-        lambda_min
-        +
-        (lambda_max - lambda_min) S_n.
-
-    Therefore:
-
-        clean history  -> lambda_n closer to lambda_min
-        bad history    -> lambda_n closer to lambda_max
-
-    Since lambda_n depends on X_0,...,X_n, it changes from
-    one realised account history to another.
-    """
-
-    severity = history_severity(
-        history
-    )
-
-    return (
-        LAMBDA_MIN
-        +
-        (
-            LAMBDA_MAX
-            -
-            LAMBDA_MIN
-        )
-        * severity
-    )
-
-
-# ============================================================
 # BADNESS AND ADAPTIVE MEMORY
 # ============================================================
 
-def badness_score(history):
+def badness_score(
+    history,
+    decay=DECAY,
+):
     """
     Recency-weighted historical badness
 
-                sum lambda_n^r X_(n-r)
-        B_n = -----------------------------
-              5 sum lambda_n^r.
+                sum lambda^r X_(n-r)
+        B_n = --------------------------
+              5 sum lambda^r.
 
-    The important difference from the old model is that
-    lambda_n now depends on the realised history.
+    Lambda is fixed for every account.
+    The memory length is what adapts to the realised history.
     """
 
     if not history:
@@ -468,9 +370,10 @@ def badness_score(history):
             "History cannot be empty."
         )
 
-    decay = adaptive_lambda(
-        history
-    )
+    if not 0 < decay < 1:
+        raise ValueError(
+            "decay must lie in (0,1)."
+        )
 
     numerator = 0.0
     denominator = 0.0
@@ -500,13 +403,18 @@ def badness_score(history):
     )
 
 
-def adaptive_memory(history):
+def adaptive_memory(
+    history,
+    decay=DECAY,
+):
     """
     Adaptive memory length
 
         N_n = 1 + floor(n B_n),
 
     where n = len(history) - 1.
+
+    Lambda is fixed, while N_n changes with the observed path.
     """
 
     n = (
@@ -515,7 +423,8 @@ def adaptive_memory(history):
     )
 
     B_n = badness_score(
-        history
+        history,
+        decay,
     )
 
     return (
@@ -528,14 +437,17 @@ def adaptive_memory(history):
     )
 
 
-def relevant_history(history):
+def relevant_history(
+    history,
+    decay=DECAY,
+):
     """
-    Keep only the part of the realised history selected
-    by adaptive memory.
+    Keep only the suffix selected by adaptive memory.
     """
 
     N_n = adaptive_memory(
-        history
+        history,
+        decay,
     )
 
     return history[
@@ -1179,7 +1091,7 @@ def adaptive_next_probabilities(
     Complete one-step adaptive probability distribution.
 
     Step 1:
-        choose lambda_n from the realised history.
+        calculate badness using the fixed decay lambda.
 
     Step 2:
         choose adaptive memory N_n.
@@ -1222,11 +1134,11 @@ def simulate_future_path(
     Simulate one complete future path.
 
     The simulated state is appended to the predicted history.
-    Therefore lambda_n, B_n and N_n are recalculated along
-    each realised simulated path.
+    The decay lambda stays fixed, while B_n and N_n are
+    recalculated along each realised simulated path.
 
-    This is the point where lambda_n really behaves as a
-    random variable on the predicted history realisation.
+    Different simulated paths can therefore acquire different
+    adaptive memory lengths even though lambda is unchanged.
     """
 
     history = list(
@@ -1577,10 +1489,8 @@ def collect_forecast_cases(
                             evaluation_future
                         ),
 
-                    "initial_lambda":
-                        adaptive_lambda(
-                            history
-                        ),
+                    "fixed_decay":
+                        DECAY,
 
                     "initial_badness":
                         badness_score(
@@ -1871,7 +1781,7 @@ def plot_one_account(
         "Account "
         f"{case['source_account_id']}  |  "
         f"history={case['history_length']} months  |  "
-        f"lambda={case['initial_lambda']:.3f}  |  "
+        f"lambda={DECAY:.3f}  |  "
         f"memory={case['initial_memory']}"
     )
 
@@ -2097,10 +2007,8 @@ def run_graph_backtest(
                         ]
                     ),
 
-                "initial_lambda":
-                    case[
-                        "initial_lambda"
-                    ],
+                "fixed_decay":
+                    DECAY,
 
                 "initial_badness":
                     case[
@@ -2350,8 +2258,8 @@ def print_simple_summary(
         )
 
     print(
-        "\nAverage initial lambda:",
-        f"{customer_results['initial_lambda'].mean():.4f}"
+        "\nFixed decay lambda:",
+        f"{DECAY:.4f}"
     )
 
     print(
@@ -2365,7 +2273,7 @@ def print_simple_summary(
     display_columns = [
         "source_account_id",
         "history_length",
-        "initial_lambda",
+        "fixed_decay",
         "initial_badness",
         "initial_memory",
         "initial_direction",
